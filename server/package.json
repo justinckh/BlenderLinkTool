@@ -1,0 +1,16 @@
+{
+  "name": "blenderlink-server",
+  "version": "1.0.0",
+  "description": "WebSocket relay server for BlenderLink",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js",
+    "dev": "nodemon index.js"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "nodemon": "^3.1.0"
+  }
+}
