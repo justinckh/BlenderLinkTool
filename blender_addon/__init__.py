@@ -16,6 +16,7 @@ import base64
 import os
 import urllib.request
 import urllib.error
+import urllib.parse
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -24,6 +25,7 @@ import urllib.error
 
 _connected       = False   # user toggled on
 _server_url      = ""      # e.g. http://localhost:8765
+_room_id         = ""      # Room identifier (scopes state on server)
 _prev_state: dict = {}     # last-sent per-object snapshot
 _applying_remote = False   # suppress depsgraph while applying browser commands
 
@@ -166,6 +168,16 @@ def _object_snapshot(obj, depsgraph=None):
 #  HTTP send (fire-and-forget in a daemon thread)
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _json_headers():
+    return {"Content-Type": "application/json"}
+
+def _endpoint(path):
+    """Build a URL with room query param appended."""
+    sep = "&" if "?" in path else "?"
+    if _room_id:
+        return f"{_server_url}{path}{sep}room={urllib.parse.quote(_room_id)}"
+    return f"{_server_url}{path}"
+
 def _send(payload: dict):
     if not _connected or not _server_url:
         return
@@ -174,9 +186,9 @@ def _send(payload: dict):
         try:
             data = json.dumps(payload).encode()
             req  = urllib.request.Request(
-                _server_url + "/blender",
+                _endpoint("/blender"),
                 data=data,
-                headers={"Content-Type": "application/json"},
+                headers=_json_headers(),
                 method="POST",
             )
             with urllib.request.urlopen(req, timeout=2):
@@ -202,7 +214,11 @@ def _poll_commands():
 
     def _fetch():
         try:
-            req = urllib.request.Request(_server_url + "/commands", method="GET")
+            req = urllib.request.Request(
+                _endpoint("/commands"),
+                headers=_json_headers(),
+                method="GET",
+            )
             with urllib.request.urlopen(req, timeout=2) as r:
                 cmds = json.loads(r.read().decode())
             if cmds:
@@ -483,7 +499,7 @@ def _full_sync():
 
 def _ping_server(url: str) -> bool:
     try:
-        req = urllib.request.Request(url + "/ping", method="GET")
+        req = urllib.request.Request(url + "/ping", method="GET")  # /ping is public
         with urllib.request.urlopen(req, timeout=3) as r:
             return r.status == 200
     except Exception as e:
@@ -501,7 +517,7 @@ class BLENDERLINK_OT_connect(bpy.types.Operator):
     bl_description = "Connect to the BlenderLink relay server"
 
     def execute(self, context):
-        global _connected, _server_url
+        global _connected, _server_url, _room_id
 
         prefs = context.scene.blenderlink
         url   = prefs.server_url.rstrip("/")
@@ -515,8 +531,10 @@ class BLENDERLINK_OT_connect(bpy.types.Operator):
             return {"CANCELLED"}
 
         _server_url = url
+        _room_id    = prefs.room_id.strip() or "default"
         _connected  = True
         _debug["state"] = "CONNECTED"
+        print(f"[BlenderLink] session key: {_room_id}")
 
         if _on_depsgraph_update not in bpy.app.handlers.depsgraph_update_post:
             bpy.app.handlers.depsgraph_update_post.append(_on_depsgraph_update)
@@ -536,8 +554,9 @@ class BLENDERLINK_OT_disconnect(bpy.types.Operator):
     bl_description = "Disconnect from the relay server"
 
     def execute(self, context):
-        global _connected
+        global _connected, _room_id
         _connected = False
+        _room_id   = ""
         _debug["state"] = "DISCONNECTED"
 
         if _on_depsgraph_update in bpy.app.handlers.depsgraph_update_post:
@@ -568,6 +587,11 @@ class BlenderLinkProps(bpy.types.PropertyGroup):
         name="Server URL",
         default="http://localhost:8765",
     )
+    room_id: bpy.props.StringProperty(
+        name="Session Key",
+        description="Paste the UUID shown in the BlenderLink web viewer (e.g. 6ba7b810-9dad-…)",
+        default="",
+    )
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -588,6 +612,7 @@ class BLENDERLINK_PT_panel(bpy.types.Panel):
         connected = state == "CONNECTED"
 
         layout.prop(prefs, "server_url")
+        layout.prop(prefs, "room_id")
 
         row = layout.row(align=True)
         row.enabled = not connected
@@ -611,6 +636,8 @@ class BLENDERLINK_PT_panel(bpy.types.Panel):
             "ERROR":        "ERROR",
         }
         box.label(text=f"State: {state}", icon=icon_map.get(state, "QUESTION"))
+        if _room_id:
+            box.label(text=f"Session: {_room_id[:8]}…", icon="SCENE_DATA")
         box.label(text=f"Messages sent: {_debug['messages_sent']}")
         box.label(text=f"Last type: {_debug['last_message_type']}")
         box.label(text=f"Last sync objects: {_debug['last_full_sync_objects']}")

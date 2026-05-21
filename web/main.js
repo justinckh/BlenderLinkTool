@@ -794,8 +794,106 @@ function handleMessage(msg) {
   rebuildObjList();
 }
 
-document.getElementById("btn-connect").addEventListener("click", () => connect(document.getElementById("server-url").value.trim()));
-connect(document.getElementById("server-url").value);
+// ─────────────────────────────────────────────────────────────────────────────
+//  Session — UUID-based room identifier
+//  The UUID is the room ID.  Browser generates it, Blender user pastes it.
+// ─────────────────────────────────────────────────────────────────────────────
+
+function _generateUUID() {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function")
+    return crypto.randomUUID();
+  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, c => {
+    const r = Math.random() * 16 | 0;
+    return (c === "x" ? r : (r & 0x3 | 0x8)).toString(16);
+  });
+}
+
+function _getOrCreateSession() {
+  // 1. UUID embedded in the URL path: /xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
+  const pathMatch = window.location.pathname.match(
+    /\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\/.*)?$/i
+  );
+  if (pathMatch) {
+    localStorage.setItem("bl_session", pathMatch[1]);
+    return pathMatch[1];
+  }
+  // 2. Persisted in localStorage (e.g. when served as a plain static file)
+  const stored = localStorage.getItem("bl_session");
+  if (stored && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(stored))
+    return stored;
+  // 3. Generate fresh UUID, persist it, and update the URL
+  const fresh = _generateUUID();
+  localStorage.setItem("bl_session", fresh);
+  history.replaceState(null, "", `/${fresh}`);
+  return fresh;
+}
+
+const SESSION_ID = _getOrCreateSession();
+
+// Surface session key in the sidebar
+const _keyEl = document.getElementById("session-key");
+if (_keyEl) _keyEl.textContent = SESSION_ID;
+document.title = `BlenderLink — ${SESSION_ID.slice(0, 8)}`;
+
+// Copy button
+document.getElementById("btn-copy-key")?.addEventListener("click", () => {
+  navigator.clipboard.writeText(SESSION_ID).then(() => {
+    const btn = document.getElementById("btn-copy-key");
+    const orig = btn.textContent;
+    btn.textContent = "Copied!";
+    btn.classList.add("copied");
+    setTimeout(() => { btn.textContent = orig; btn.classList.remove("copied"); }, 1500);
+  }).catch(() => {
+    // Fallback: select text so user can copy manually
+    _keyEl?.focus();
+  });
+});
+
+// New session button — generates a fresh UUID and reloads
+document.getElementById("btn-new-session")?.addEventListener("click", () => {
+  if (!confirm("Start a new session? This will disconnect Blender and generate a new key.")) return;
+  const newId = _generateUUID();
+  localStorage.setItem("bl_session", newId);
+  window.location.href = `/${newId}`;
+});
+
+// Advanced: manual WS server URL override (hidden by default)
+const _defaultWsUrl = (() => {
+  const proto = window.location.protocol === "https:" ? "wss" : "ws";
+  return `${proto}://${window.location.host}/ws`;
+})();
+
+const _savedWsUrl = localStorage.getItem("bl_server") || _defaultWsUrl;
+const _serverInput = document.getElementById("server-url");
+if (_serverInput) _serverInput.value = _savedWsUrl;
+
+document.getElementById("btn-show-advanced")?.addEventListener("click", () => {
+  const row = document.getElementById("server-row");
+  const btn = document.getElementById("btn-show-advanced");
+  const visible = row.style.display === "flex";
+  row.style.display = visible ? "none" : "flex";
+  btn.textContent   = visible ? "⚙ Advanced" : "⚙ Hide";
+});
+
+function _buildWsUrl(baseUrl) {
+  try {
+    const u = new URL(baseUrl);
+    u.searchParams.set("room", SESSION_ID);
+    return u.toString();
+  } catch {
+    const sep = baseUrl.includes("?") ? "&" : "?";
+    return `${baseUrl}${sep}room=${encodeURIComponent(SESSION_ID)}`;
+  }
+}
+
+document.getElementById("btn-connect")?.addEventListener("click", () => {
+  const raw = (document.getElementById("server-url")?.value ?? "").trim();
+  if (raw) localStorage.setItem("bl_server", raw);
+  connect(_buildWsUrl(raw || _savedWsUrl));
+});
+
+// Auto-connect on load using the persisted or derived WS URL
+connect(_buildWsUrl(_savedWsUrl));
 
 // ─────────────────────────────────────────────────────────────────────────────
 //  Object list (sidebar)

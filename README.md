@@ -21,8 +21,8 @@ npm start
 You should see:
 ```
 BlenderLink relay server running
-  Blender addon connects on  ws://localhost:8765
-  Browser clients connect on ws://localhost:8766
+  HTTP (Blender + web)  http://localhost:8765
+  WebSocket (browsers)  ws://localhost:8765/ws
 ```
 
 ### 2. Install the Blender addon
@@ -43,7 +43,7 @@ BlenderLink relay server running
 ### 3. Connect from Blender
 
 1. Go to **Properties → Scene → BlenderLink** panel.
-2. The URL defaults to `ws://localhost:8765` — leave it unless your server is remote.
+2. **Server URL** defaults to `http://localhost:8765` — use your production `https://…` URL when deployed.
 3. Click **Connect**.
 4. Click **Force Full Sync** to push the current scene immediately.
 
@@ -56,7 +56,7 @@ cd web
 npx serve .          # or: python3 -m http.server 3000
 ```
 
-Visit `http://localhost:3000`. The page auto-connects to `ws://localhost:8766`.
+Visit `http://localhost:8765` (the relay serves the viewer). WebSocket auto-connects to `/ws` on the same host.
 
 ---
 
@@ -82,9 +82,9 @@ blender_addon/__init__.py   Blender Python addon
   - Diffs per-object state each frame (location, rotation, scale, materials)
   - Sends JSON diffs via websocket-client to the relay server
 
-server/index.js             Node.js WebSocket relay
-  - Port 8765: accepts Blender addon connections
-  - Port 8766: accepts browser connections
+server/index.js             Node.js relay (HTTP + WebSocket on one port)
+  - HTTP: Blender addon, static web viewer
+  - WebSocket /ws: browser live stream
   - Maintains scene state; sends full snapshot to new browsers
   - Fan-out: relays every diff to all connected browsers
 

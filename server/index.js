@@ -1,38 +1,57 @@
+require("dotenv").config();          // loads server/.env if present
 const http = require("http");
+const fs   = require("fs");
+const path = require("path");
 const { WebSocketServer, WebSocket } = require("ws");
+const { URL } = require("url");
+const crypto = require("crypto");
 
-const HTTP_PORT  = 8765;  // Blender addon POSTs/GETs here
-const WS_PORT    = 8766;  // Browser WebSocket clients connect here
+const WEB_DIR = path.join(__dirname, "..", "web");
+
+const PORT = Number(process.env.PORT) || 8765;
+
+function getWsRoom(req) {
+  try {
+    const u = new URL(req.url, "http://x");
+    return u.searchParams.get("room") || "default";
+  } catch { return "default"; }
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
-//  Scene state (persisted so late-joining browsers get a full snapshot)
+//  Scene state (keyed by room ID for future multi-room support)
+//  Currently single-room; room scoping is wired so upgrading to Redis is a
+//  drop-in replacement.
 // ─────────────────────────────────────────────────────────────────────────────
 
-const sceneState = {
-  objects:  {},
-  textures: {},
-  lights:   {},
-};
+const rooms = new Map(); // roomId → { objects, textures, lights }
 
-function applyDiff(diff) {
+function getRoom(roomId) {
+  if (!rooms.has(roomId)) {
+    rooms.set(roomId, { objects: {}, textures: {}, lights: {} });
+  }
+  return rooms.get(roomId);
+}
+
+function applyDiff(roomId, diff) {
+  const state = getRoom(roomId);
   if (diff.type === "transform") {
-    const obj = sceneState.objects[diff.name] ?? {};
+    const obj = state.objects[diff.name] ?? {};
     if (diff.location) obj.location = diff.location;
     if (diff.rotation) obj.rotation = diff.rotation;
     if (diff.scale)    obj.scale    = diff.scale;
-    sceneState.objects[diff.name] = obj;
+    state.objects[diff.name] = obj;
   }
   if (diff.type === "material") {
-    const obj = sceneState.objects[diff.name] ?? {};
+    const obj = state.objects[diff.name] ?? {};
     obj.materials = obj.materials ?? {};
     obj.materials[diff.slot] = diff.material;
-    sceneState.objects[diff.name] = obj;
+    state.objects[diff.name] = obj;
   }
   if (diff.type === "texture") {
-    sceneState.textures[diff.textureName] = { dataUrl: diff.dataUrl };
+    state.textures[diff.textureName] = { dataUrl: diff.dataUrl };
   }
   if (diff.type === "object_added") {
-    sceneState.objects[diff.name] = {
+    state.objects[diff.name] = {
       location:  diff.location,
       rotation:  diff.rotation,
       scale:     diff.scale,
@@ -40,107 +59,132 @@ function applyDiff(diff) {
       materials: diff.materials ?? {},
     };
   }
-  if (diff.type === "object_removed") {
-    delete sceneState.objects[diff.name];
-  }
-  if (diff.type === "light_update") {
-    sceneState.lights[diff.name] = { ...diff };
-  }
-  if (diff.type === "light_removed") {
-    delete sceneState.lights[diff.name];
-  }
+  if (diff.type === "object_removed") { delete state.objects[diff.name]; }
+  if (diff.type === "light_update")   { state.lights[diff.name] = { ...diff }; }
+  if (diff.type === "light_removed")  { delete state.lights[diff.name]; }
   if (diff.type === "full_sync") {
-    sceneState.objects  = diff.objects  ?? {};
-    sceneState.textures = diff.textures ?? {};
-    sceneState.lights   = diff.lights   ?? {};
+    state.objects  = diff.objects  ?? {};
+    state.textures = diff.textures ?? {};
+    state.lights   = diff.lights   ?? {};
   }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-//  Browser WebSocket server (port 8766)
+//  Command queues (per room, for Blender to poll)
 // ─────────────────────────────────────────────────────────────────────────────
 
-const browserWss     = new WebSocketServer({ port: WS_PORT });
-const browserClients = new Set();
+const commandQueues = new Map(); // roomId → cmd[]
 
-// Commands sent from browsers, queued for Blender to poll
-const commandQueue = [];
+function getRoomQueue(roomId) {
+  if (!commandQueues.has(roomId)) commandQueues.set(roomId, []);
+  return commandQueues.get(roomId);
+}
 
-browserWss.on("connection", (ws) => {
-  browserClients.add(ws);
-  console.log(`[browser] connected  (total: ${browserClients.size})`);
+// roomId → Set<ws>
+const roomClients = new Map();
 
-  // Send full scene snapshot so browser can bootstrap its Three.js scene
-  ws.send(JSON.stringify({ type: "full_sync", ...sceneState }));
+function getRoomClients(roomId) {
+  if (!roomClients.has(roomId)) roomClients.set(roomId, new Set());
+  return roomClients.get(roomId);
+}
 
-  // Receive commands from this browser (transform_cmd, material_cmd)
-  ws.on("message", (raw) => {
-    let cmd;
-    try { cmd = JSON.parse(raw); } catch { return; }
-    commandQueue.push(cmd);
-    // Mirror to all OTHER browsers so multi-client views stay in sync
-    const str = raw.toString();
-    for (const client of browserClients) {
-      if (client !== ws && client.readyState === WebSocket.OPEN) client.send(str);
-    }
-    console.log(`[browser→cmd] ${cmd.type} → ${cmd.name ?? ""}`);
-  });
-
-  ws.on("close", () => {
-    browserClients.delete(ws);
-    console.log(`[browser] disconnected (total: ${browserClients.size})`);
-  });
-});
-
-function broadcast(payload) {
+function broadcastToRoom(roomId, payload, except = null) {
   const raw = JSON.stringify(payload);
-  for (const client of browserClients) {
-    if (client.readyState === WebSocket.OPEN) client.send(raw);
+  for (const client of getRoomClients(roomId)) {
+    if (client !== except && client.readyState === WebSocket.OPEN) client.send(raw);
   }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-//  HTTP server (port 8765) — Blender addon POSTs diffs, GETs commands
+//  HTTP server — Blender addon, static web, and WebSocket upgrade on /ws
 // ─────────────────────────────────────────────────────────────────────────────
+
+// UUID path pattern: /xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
+const UUID_PATH_RE = /^\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+
+// Static assets served from ../web/
+const STATIC_MAP = {
+  "/main.js": ["application/javascript", "main.js"],
+};
+
+function serveFile(res, filePath, contentType) {
+  try {
+    const content = fs.readFileSync(filePath);
+    res.writeHead(200, { "Content-Type": contentType + "; charset=utf-8" });
+    res.end(content);
+  } catch {
+    res.writeHead(404); res.end("not found");
+  }
+}
 
 const httpServer = http.createServer((req, res) => {
   res.setHeader("Access-Control-Allow-Origin",  "*");
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
   res.setHeader("Access-Control-Allow-Headers", "Content-Type");
 
-  if (req.method === "OPTIONS") {
-    res.writeHead(204); res.end(); return;
+  if (req.method === "OPTIONS") { res.writeHead(204); res.end(); return; }
+
+  // ── Static web serving ──────────────────────────────────────────────────
+
+  // GET / → redirect to a freshly-generated UUID session
+  if (req.method === "GET" && req.url === "/") {
+    const id = crypto.randomUUID();
+    res.writeHead(302, { Location: `/${id}` });
+    res.end();
+    return;
   }
 
-  // Health-check / ping
+  // GET /{uuid} → serve the viewer (UUID becomes the room ID in the browser)
+  if (req.method === "GET" && UUID_PATH_RE.test(req.url)) {
+    serveFile(res, path.join(WEB_DIR, "index.html"), "text/html");
+    return;
+  }
+
+  // GET /main.js, etc. → serve static assets
+  if (req.method === "GET" && STATIC_MAP[req.url]) {
+    const [ct, file] = STATIC_MAP[req.url];
+    serveFile(res, path.join(WEB_DIR, file), ct);
+    return;
+  }
+
   if (req.method === "GET" && req.url === "/ping") {
     res.writeHead(200, { "Content-Type": "text/plain" });
     res.end("pong");
     return;
   }
 
-  // Blender polls this to receive commands from the browser
-  if (req.method === "GET" && req.url === "/commands") {
-    const cmds = commandQueue.splice(0); // drain queue atomically
+  if (req.method === "GET" && req.url === "/health") {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ status: "ok", rooms: rooms.size }));
+    return;
+  }
+
+  // Extract roomId from query param (Blender addon appends ?room=XYZ)
+  let roomId = "default";
+  try { roomId = new URL(req.url, "http://x").searchParams.get("room") || "default"; } catch {}
+
+  // Blender polls for browser commands
+  if (req.method === "GET" && req.url.startsWith("/commands")) {
+    const cmds = getRoomQueue(roomId).splice(0);
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify(cmds));
     return;
   }
 
   // Blender diff payload
-  if (req.method === "POST" && req.url === "/blender") {
+  if (req.method === "POST" && req.url.startsWith("/blender")) {
     let body = "";
     req.on("data", chunk => (body += chunk));
     req.on("end", () => {
       try {
         const diff = JSON.parse(body);
-        applyDiff(diff);
-        broadcast(diff);
+        applyDiff(roomId, diff);
+        broadcastToRoom(roomId, diff);
 
         if (diff.type !== "texture") {
-          console.log(`[blender] ${diff.type} → ${diff.name ?? diff.textureName ?? ""}`);
+          console.log(`[blender] room=${roomId} ${diff.type} → ${diff.name ?? diff.textureName ?? ""}`);
         } else {
-          console.log(`[blender] texture → ${diff.textureName} (${(body.length / 1024).toFixed(1)} KB)`);
+          console.log(`[blender] room=${roomId} texture → ${diff.textureName} (${(body.length / 1024).toFixed(1)} KB)`);
         }
 
         res.writeHead(200, { "Content-Type": "text/plain" });
@@ -155,8 +199,33 @@ const httpServer = http.createServer((req, res) => {
   res.writeHead(404); res.end("not found");
 });
 
-httpServer.listen(HTTP_PORT, () => {
+const browserWss = new WebSocketServer({ server: httpServer, path: "/ws" });
+
+browserWss.on("connection", (ws, req) => {
+  const roomId = getWsRoom(req);
+  const clients = getRoomClients(roomId);
+  clients.add(ws);
+  console.log(`[browser] connected  room=${roomId} (total in room: ${clients.size})`);
+
+  const state = getRoom(roomId);
+  ws.send(JSON.stringify({ type: "full_sync", ...state }));
+
+  ws.on("message", (raw) => {
+    let cmd;
+    try { cmd = JSON.parse(raw); } catch { return; }
+    getRoomQueue(roomId).push(cmd);
+    broadcastToRoom(roomId, cmd, ws);
+    console.log(`[browser→cmd] room=${roomId} ${cmd.type} → ${cmd.name ?? ""}`);
+  });
+
+  ws.on("close", () => {
+    clients.delete(ws);
+    console.log(`[browser] disconnected room=${roomId} (total in room: ${clients.size})`);
+  });
+});
+
+httpServer.listen(PORT, () => {
   console.log("BlenderLink relay server running");
-  console.log(`  Blender addon  →  http://localhost:${HTTP_PORT}  (POST diffs / GET commands)`);
-  console.log(`  Browser clients→  ws://localhost:${WS_PORT}`);
+  console.log(`  HTTP (Blender + web)  http://localhost:${PORT}`);
+  console.log(`  WebSocket (browsers)  ws://localhost:${PORT}/ws`);
 });

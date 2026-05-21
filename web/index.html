@@ -65,10 +65,61 @@
     #status-badge.connecting .dot { background:#facc15; animation: pulse .6s infinite; }
     @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:.3} }
 
-    /* server row */
+    /* session key card */
+    #session-section {
+      padding: 10px 14px 12px;
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+    #session-label {
+      font-size: 9px; font-weight: 700; letter-spacing: .1em;
+      text-transform: uppercase; color: var(--muted);
+      margin-bottom: 7px;
+    }
+    #session-key-row {
+      display: flex; align-items: center; gap: 6px;
+    }
+    #session-key {
+      flex: 1;
+      font-family: 'SF Mono', 'Fira Code', 'Consolas', monospace;
+      font-size: 9px; letter-spacing: .03em;
+      color: #a5b4fc;
+      background: #0e0e16;
+      border: 1px solid #2e2e45;
+      border-radius: 5px;
+      padding: 5px 8px;
+      word-break: break-all;
+      line-height: 1.5;
+      user-select: all;
+    }
+    #btn-copy-key {
+      flex-shrink: 0;
+      background: var(--accent); border: none; border-radius: 5px;
+      color: #fff; font-size: 10px; font-weight: 600;
+      padding: 5px 9px; cursor: pointer; white-space: nowrap;
+      transition: background .15s;
+    }
+    #btn-copy-key:hover    { background: var(--accent-dk); }
+    #btn-copy-key.copied   { background: #16a34a; }
+    #session-hint {
+      font-size: 9px; color: var(--muted);
+      margin-top: 6px;
+    }
+    #session-footer-row {
+      display: flex; gap: 10px;
+      margin-top: 7px;
+    }
+    .link-btn {
+      background: none; border: none; padding: 0;
+      font-size: 9px; color: #555; cursor: pointer;
+      font-family: inherit; text-decoration: underline;
+    }
+    .link-btn:hover { color: var(--subtle); }
+
+    /* advanced WS server row (hidden by default) */
     #server-row {
-      display: flex; gap: 5px;
-      padding: 8px 14px;
+      display: none; gap: 5px;
+      padding: 6px 14px 8px;
       border-bottom: 1px solid var(--border);
       flex-shrink: 0;
     }
@@ -278,14 +329,29 @@
     <p>Live 3D preview from Blender</p>
   </header>
 
+  <!-- Session key card -->
+  <div id="session-section">
+    <div id="session-label">Session Key</div>
+    <div id="session-key-row">
+      <span id="session-key" title="Your session key — click to select all">—</span>
+      <button id="btn-copy-key">Copy</button>
+    </div>
+    <div id="session-hint">Paste this key in Blender to connect</div>
+    <div id="session-footer-row">
+      <button class="link-btn" id="btn-new-session">New session</button>
+      <button class="link-btn" id="btn-show-advanced">⚙ Advanced</button>
+    </div>
+  </div>
+
+  <!-- Advanced: manual WS server override (hidden by default) -->
+  <div id="server-row">
+    <input id="server-url" type="text" spellcheck="false" placeholder="ws://localhost:8766" />
+    <button id="btn-connect">Reconnect</button>
+  </div>
+
   <div id="status-badge" class="disconnected">
     <span class="dot"></span>
     <span id="status-text">Disconnected</span>
-  </div>
-
-  <div id="server-row">
-    <input id="server-url" type="text" value="ws://localhost:8766" spellcheck="false" />
-    <button id="btn-connect">Connect</button>
   </div>
 
   <div class="sec-label">Objects</div>
@@ -417,6 +483,6 @@
   }
 }
 </script>
-<script type="module" src="main.js"></script>
+<script type="module" src="/main.js"></script>
 </body>
 </html>
